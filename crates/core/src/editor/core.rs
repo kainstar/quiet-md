@@ -13,6 +13,9 @@ use std::time::Duration;
 use web_time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "multi.rs"]
+mod multi;
+
 pub const TITLE: BlockId = BlockId(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +52,24 @@ pub enum Seg {
 }
 
 pub type Path = Vec<Seg>;
+
+/// 格式刷's format (`Core::pick_format`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brush {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub text_color: Option<ColorName>,
+    pub bg_color: Option<ColorName>,
+    /// The block's kind, when the whole of a paragraph, heading or list item was taken.
+    pub kind: Option<BlockKind>,
+}
+
+/// The kinds 格式刷 carries from block to block: a paragraph, a heading, a list item.
+fn paints_kind(k: &BlockKind) -> bool {
+    matches!(k, BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. })
+}
 
 /// A selectable stop in document order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -537,7 +558,7 @@ fn head_of(d: &Document) -> Document {
 /// it that have them as they are, so recording a step of a long document copies only the blocks
 /// changed since the step before (Enter in a million characters copied them all, 13–30 ms).
 #[derive(Clone, Default)]
-struct Kept { head: Document, blocks: Vec<std::sync::Arc<Block>> }
+struct Kept { extra: Vec<Selection>, head: Document, blocks: Vec<std::sync::Arc<Block>> }
 
 /// Where `was` has `now`'s top-level blocks as they are: the first `a` of each and the last from
 /// `n` of `now` and from `w` of `was` (an edit is mostly in one place), and between those, for each
@@ -587,7 +608,7 @@ impl Kept {
                 out
             }
         };
-        (Kept { head: head_of(doc), blocks }, bytes)
+        (Kept { extra: Vec::new(), head: head_of(doc), blocks }, bytes)
     }
 
     /// A copy of the document kept.
@@ -626,7 +647,7 @@ impl Kept {
         now.blocks.splice(a..a, back);
         let h = &self.head;
         let doc = Document { title: h.title.clone(), icon: now.icon.clone(), cover: h.cover.clone(), props: h.props.clone(), comments: now.comments.clone(), blocks: std::mem::take(&mut now.blocks) };
-        (doc, Kept { head: now, blocks: kept }, bytes)
+        (doc, Kept { extra: Vec::new(), head: now, blocks: kept }, bytes)
     }
 
     /// Every block, as `Document::for_each_block`.
@@ -663,6 +684,7 @@ pub const PARA_INDENT: &str = "\u{3000}\u{3000}";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
     Typing,
+    MultiTyping,
     Delete,
     /// Typing in an equation's editor.
     Equation,
@@ -742,6 +764,7 @@ fn covers(outer: &[Seg], inner: &[Seg]) -> bool {
 pub struct Core {
     pub doc: Document,
     pub sel: Selection,
+    pub extra: Vec<Selection>,
     /// Set while whole blocks are selected (Esc, handle click, ⌘A, ⇧↑ at a block edge).
     pub block_sel: Option<BlockSel>,
     /// Set while table cells are selected (a cell drag, a row / column bar
@@ -868,6 +891,7 @@ impl Core {
         let start = if doc.title.is_empty() || hidden { TITLE } else { first };
         Core {
             doc,
+            extra: Vec::new(),
             sel: Selection::caret(Pos::new(start, 0)),
             block_sel: None,
             cell_sel: None,
@@ -1252,6 +1276,13 @@ impl Core {
     /// coalesces into one undo step while each keystroke follows the previous
     /// one within 700 ms (the window slides).
     pub fn checkpoint(&mut self, kind: EditKind) {
+        // A single-selection command may follow an undo inside an edit group.
+        // Remember all ranges for undo, but don't leave stale offsets after it.
+        self.checkpoint_selections(kind);
+        self.extra.clear();
+    }
+
+    fn checkpoint_selections(&mut self, kind: EditKind) {
         // where the document is as the history's newest step, if the view asked already (`diff`)
         let known = self.undo.back().and_then(|s| match &*self.diff.0.borrow() {
             Some((k, d)) if *k == (self.generation, std::sync::Arc::as_ptr(s) as usize) => d.clone(),
@@ -1278,7 +1309,9 @@ impl Core {
         );
         if !coalesce && self.group.0 != Some(true) {
             // (the document as it was before this call's bump)
-            let (doc, bytes) = Kept::of(&self.doc, self.undo.back().map(|s| &s.doc), known.as_ref().map(|d| &d.0).or(typed.as_ref()));
+            let (mut doc, bytes) = Kept::of(&self.doc, self.undo.back().map(|s| &s.doc), known.as_ref().map(|d| &d.0).or(typed.as_ref()));
+            doc.extra.clone_from(&self.extra);
+            let bytes = bytes + std::mem::size_of_val(doc.extra.as_slice());
             self.push_undo(Snapshot { doc, sel: self.sel, bytes, generation: Some(self.generation - 1) });
         }
         if self.group.0.is_some() { self.group.0 = Some(true); }
@@ -1399,6 +1432,7 @@ impl Core {
             }
         };
         rename(&mut self.doc, &mut self.sel);
+        if !self.extra.is_empty() { self.fix_selection(); }
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             let snapshot = unshared(snapshot);
             rename(&mut snapshot.doc.head, &mut snapshot.sel);
@@ -1412,7 +1446,9 @@ impl Core {
         // An open group's step is gone (or redone): what it edits next records its own.
         if self.group.0.is_some() { self.group.0 = Some(false); }
         self.generation += 1;
-        let (doc, kept, bytes) = s.doc.trade(std::mem::take(&mut self.doc));
+        let (doc, mut kept, bytes) = s.doc.trade(std::mem::take(&mut self.doc));
+        kept.extra = std::mem::replace(&mut self.extra, s.doc.extra.clone());
+        let bytes = bytes + std::mem::size_of_val(kept.extra.as_slice());
         self.doc = doc;
         self.redo.push(std::sync::Arc::new(Snapshot { doc: kept, sel: self.sel, bytes, generation: None }));
         self.sel = s.sel;
@@ -1430,7 +1466,9 @@ impl Core {
         let Some(s) = self.redo.pop() else { return false };
         if self.group.0.is_some() { self.group.0 = Some(false); }
         self.generation += 1;
-        let (doc, kept, bytes) = s.doc.trade(std::mem::take(&mut self.doc));
+        let (doc, mut kept, bytes) = s.doc.trade(std::mem::take(&mut self.doc));
+        kept.extra = std::mem::replace(&mut self.extra, s.doc.extra.clone());
+        let bytes = bytes + std::mem::size_of_val(kept.extra.as_slice());
         self.doc = doc;
         self.push_undo(Snapshot { doc: kept, sel: self.sel, bytes, generation: None });
         self.sel = s.sel;
@@ -1484,6 +1522,7 @@ impl Core {
         let scope = |id: BlockId| us().iter().find(|u| u.id == id).map(|u| u.scope);
         let crossed = self.cell_sel.is_none() && sel.anchor.block != sel.head.block && scope(sel.anchor.block) != scope(sel.head.block);
         self.sel = if crossed { Selection::caret(sel.head) } else { sel };
+        if !self.extra.is_empty() { self.set_selections(self.selections()); }
     }
 
     // ---- primitive mutations (no checkpoint)
@@ -1731,6 +1770,11 @@ impl Core {
         let from = self.generation;
         let caret = self.sel.is_collapsed() && self.block_sel.is_none() && self.text_of(self.sel.head.block).is_some();
         self.checkpoint(EditKind::Typing);
+        self.insert_text_inner(s);
+        if caret { self.note_text(from, self.sel.head.block) }
+    }
+
+    fn insert_text_inner(&mut self, s: &str) {
         let mut p = self.delete_selection_inner();
         if self.text_of(p.block).is_none() {
             // Caret on an atomic block: typing goes into a new paragraph below.
@@ -1748,7 +1792,6 @@ impl Core {
             t.insert_plain(p.offset, s, marks);
         }
         self.sel = Selection::caret(Pos::new(p.block, p.offset + s.len()));
-        if caret { self.note_text(from, p.block) }
     }
 
     /// The blocks whose text alone changed between generation `since` and now (empty when it is
@@ -1766,6 +1809,7 @@ impl Core {
     /// The ends of the selection, the block selection's too.
     fn sel_ends(&self) -> Vec<BlockId> {
         let mut out = vec![self.sel.anchor.block, self.sel.head.block];
+        out.extend(self.extra.iter().flat_map(|s| [s.anchor.block, s.head.block]));
         out.extend(self.block_sel.iter().flat_map(|b| [b.anchor, b.head]));
         out
     }
@@ -2134,6 +2178,13 @@ impl Core {
         }
     }
 
+    pub fn set_html_view(&mut self, id: BlockId, view: crate::model::HtmlView) {
+        if !matches!(self.kind_of(id), Some(BlockKind::Html(a)) if a.view != view) { return }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(BlockKind::Html(a)) = self.block_mut(id).map(|b| &mut b.kind) { a.view = view; }
+    }
+
     /// 画板: block `id`'s scene replaced (the full-window board closed with
     /// changes), as one undo step. False when nothing changed.
     /// `join`: the open board saving as it's edited — every change after
@@ -2204,7 +2255,54 @@ impl Core {
             self.insert_after(p.block, nb);
             id
         };
+        (self.block_sel, self.cell_sel) = (None, None);
+        self.sel = Selection::caret(Pos::new(id, 0));
+        Some(id)
+    }
+
+    /// 卡片视图 / 预览视图 of a 嵌入 (#831), or its preview's height (None: as tall as it starts).
+    pub fn set_embed(&mut self, id: BlockId, view: crate::model::FileView, height: Option<f32>) {
+        if !matches!(self.kind_of(id), Some(BlockKind::Embed { view: v, height: h }) if *v != view || *h != height) { return }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id) { b.kind = BlockKind::Embed { view, height } }
+    }
+
+    /// 链接视图: the 嵌入 becomes a paragraph holding its mention (same alignment); the caret
+    /// lands after it. A Markdown file's `![[…]]` becomes those words again.
+    pub fn embed_to_inline(&mut self, id: BlockId) {
+        if !matches!(self.kind_of(id), Some(BlockKind::Embed { .. })) { return }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let Some(b) = self.block_mut(id) else { return };
+        b.kind = BlockKind::Text;
+        let end = b.text.len();
         self.block_sel = None;
+        self.sel = Selection::caret(Pos::new(id, end));
+    }
+
+    /// 卡片视图 / 预览视图 of a mention: it moves out of its paragraph into a 嵌入 right after
+    /// it (taking the paragraph's place when nothing else is left in it), as `inline_to_file`.
+    pub fn inline_to_embed(&mut self, p: Pos, view: crate::model::FileView) -> Option<BlockId> {
+        if p.block == TITLE { return None }
+        let link = self.doc_link_at(p)?;
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let t = self.text_mut(p.block)?;
+        t.replace(p.offset..p.offset + EQUATION.len(), &RichText::default());
+        let b = self.block(p.block)?;
+        let empty = matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty();
+        let nb = crate::docxml::embed_block(link, view);
+        let id = if empty {
+            let b = self.block_mut(p.block)?;
+            (b.kind, b.text) = (nb.kind, nb.text);
+            b.id
+        } else {
+            let id = nb.id;
+            self.insert_after(p.block, nb);
+            id
+        };
+        (self.block_sel, self.cell_sel) = (None, None);
         self.sel = Selection::caret(Pos::new(id, 0));
         Some(id)
     }
@@ -3667,7 +3765,7 @@ impl Core {
     pub fn toggle_mark(&mut self, get: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) { self.hinted(&self.sel_ends(), Some(1), |c| c.toggle_mark_here(get, set)) }
 
     fn toggle_mark_here(&mut self, get: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) {
-        if self.sel.is_collapsed() {
+        if self.sel.is_collapsed() && self.extra.iter().all(Selection::is_collapsed) {
             let p = self.sel.head;
             let mut m = self.pending_marks.clone().unwrap_or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default());
             let v = get(&m);
@@ -3675,18 +3773,12 @@ impl Core {
             self.pending_marks = Some(m);
             return;
         }
-        let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        let targets = self.mark_targets();
         if targets.is_empty() {
             return;
         }
         let all = targets.iter().all(|(id, r)| self.text_of(*id).unwrap().all_marks(r.clone(), get));
-        self.checkpoint(EditKind::Other);
+        self.checkpoint_selections(EditKind::Other);
         for (id, r) in targets {
             self.text_mut(id).unwrap().update_marks(r, |m| set(m, !all));
         }
@@ -3696,20 +3788,77 @@ impl Core {
     pub fn apply_marks(&mut self, f: impl Fn(&mut Marks) + Copy) { self.hinted(&self.sel_ends(), Some(1), |c| c.apply_marks_here(f)) }
 
     fn apply_marks_here(&mut self, f: impl Fn(&mut Marks) + Copy) {
-        let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        if !self.extra.is_empty() && self.sel.is_collapsed() && self.extra.iter().all(Selection::is_collapsed) {
+            let p = self.sel.head;
+            let mut m = self.pending_marks.take().unwrap_or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default());
+            f(&mut m);
+            self.pending_marks = Some(m);
+            return
+        }
+        let targets = self.mark_targets();
         if targets.is_empty() {
             return;
         }
-        self.checkpoint(EditKind::Other);
+        self.checkpoint_selections(EditKind::Other);
         for (id, r) in targets {
             self.text_mut(id).unwrap().update_marks(r, f);
         }
+    }
+
+    /// 格式刷 (#829): the format where the selection starts (where the caret is, none selected): its
+    /// bold, italic, underline, strikethrough and colours, not inline code, a link or a comment; and
+    /// the kind of its block (a heading's level, a list's type, a paragraph) when the whole block is
+    /// taken, as Word takes a paragraph's format with its mark.
+    pub fn pick_format(&self) -> Option<Brush> {
+        let (s, e) = self.ordered();
+        if s.block == TITLE || self.is_code(s.block) { return None }
+        let b = self.block(s.block)?;
+        if !b.kind.has_text() { return None }
+        let first = if s == e { s.offset } else { b.text.text[s.offset..].chars().next().map_or(s.offset, |c| s.offset + c.len_utf8()) };
+        let m = b.text.marks_at(first);
+        let whole = s == e || s.offset == 0 && (e.block != s.block || e.offset >= b.text.len());
+        let kind = (whole && paints_kind(&b.kind)).then(|| match &b.kind {
+            BlockKind::Ordered { .. } => BlockKind::Ordered { seq: None },
+            BlockKind::Todo { .. } => BlockKind::Todo { done: false },
+            k => k.clone(),
+        });
+        Some(Brush { bold: m.bold, italic: m.italic, underline: m.underline, strike: m.strike, text_color: m.text_color, bg_color: m.bg_color, kind })
+    }
+
+    /// 格式刷's stroke: the selection takes `brush`'s marks, and each block it touches its kind; a
+    /// click with nothing selected paints the word there, or the whole block when the brush
+    /// carries a kind (Word's). One undo step.
+    pub fn paint_format(&mut self, brush: &Brush) { self.hinted(&self.sel_ends(), Some(1), |c| c.paint_format_here(brush)) }
+
+    fn paint_format_here(&mut self, brush: &Brush) {
+        let us = self.units();
+        let collapsed = self.sel.is_collapsed();
+        let targets: Vec<(BlockId, Range<usize>)> = us.iter()
+            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
+            .filter_map(|u| if !collapsed { self.range_in(u.id, &us).map(|r| (u.id, r)) } else if u.id != self.sel.head.block { None }
+                else if brush.kind.is_some() { Some((u.id, 0..self.len_of(u.id))) }
+                else { self.text_of(u.id).map(|t| (u.id, word_at(&t.text, self.sel.head.offset))) })
+            .collect();
+        if targets.is_empty() { return }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let b = brush.clone();
+        for (id, r) in &targets {
+            if r.is_empty() { continue }
+            self.text_mut(*id).unwrap().update_marks(r.clone(), |m| {
+                (m.bold, m.italic, m.underline, m.strike) = (b.bold, b.italic, b.underline, b.strike);
+                (m.text_color, m.bg_color) = (b.text_color.clone(), b.bg_color.clone());
+            });
+        }
+        if let Some(kind) = &brush.kind {
+            for (id, _) in &targets {
+                if self.block(*id).is_some_and(|x| paints_kind(&x.kind) && std::mem::discriminant(&x.kind) != std::mem::discriminant(kind) || matches!((&x.kind, kind), (BlockKind::Heading { level: a, .. }, BlockKind::Heading { level: b, .. }) if a != b)) {
+                    self.turn_one(*id, kind.clone());
+                }
+            }
+            self.normalize();
+        }
+        self.fix_selection();
     }
 
     /// Apply to whole blocks (block menu → 颜色). Code keeps no marks, as with a text selection.
@@ -5930,6 +6079,35 @@ mod tests {
         c.apply_marks_to_blocks(&ids, |m| m.text_color = Some(ColorName("red".into())));
         assert_eq!(xml(&c), "<title>T</title>\n<p><span text-color=\"red\"><b>a</b></span></p>\n<pre lang=\"rust\"><code>fn</code></pre>\n");
         assert!(c.block(code).unwrap().text.runs.iter().all(|r| r.marks == Marks::default()));
+    }
+
+    /// 格式刷 (#829): a whole heading in blue painted over a highlighted paragraph makes it the same
+    /// heading in blue, its highlight gone, in one undo step; part of a line takes its marks alone,
+    /// and inline code and links stay where they were.
+    #[test]
+    fn format_painter_takes_marks_and_a_whole_blocks_kind() {
+        let mut c = doc("<title>T</title><h2><span text-color=\"blue\">一、每天必做</span></h2><p>x</p><p><span background-color=\"yellow\">二、每周必做</span></p>");
+        let (h, p) = (id(&c, 1), id(&c, 3));
+        c.sel = Selection { anchor: Pos::new(h, 0), head: Pos::new(h, c.len_of(h)) };
+        let brush = c.pick_format().unwrap();
+        assert!(matches!(brush.kind, Some(BlockKind::Heading { level: 2, .. })));
+        c.sel = Selection { anchor: Pos::new(p, 0), head: Pos::new(p, c.len_of(p)) };
+        c.paint_format(&brush);
+        assert_eq!(xml(&c), "<title>T</title>\n<h2><span text-color=\"blue\">一、每天必做</span></h2>\n<p>x</p>\n<h2><span text-color=\"blue\">二、每周必做</span></h2>\n");
+        c.undo();
+        assert_eq!(c.kind_of(p), Some(&BlockKind::Text));
+        // part of a line: its marks, not its kind
+        let mut c = doc("<title>T</title><h1><b>粗</b>体</h1><p>甲<code>c</code><a href=\"https://a.com/\">链</a></p>");
+        let (h, p) = (id(&c, 1), id(&c, 2));
+        c.sel = Selection { anchor: Pos::new(h, 0), head: Pos::new(h, "粗".len()) };
+        let brush = c.pick_format().unwrap();
+        assert_eq!((brush.bold, brush.kind.is_none()), (true, true));
+        c.sel = Selection { anchor: Pos::new(p, 0), head: Pos::new(p, c.len_of(p)) };
+        c.paint_format(&brush);
+        assert_eq!(c.kind_of(p), Some(&BlockKind::Text));
+        let t = &c.block(p).unwrap().text;
+        assert!(t.spans().all(|(_, m)| m.bold));
+        assert!(t.spans().any(|(_, m)| m.code) && t.spans().any(|(_, m)| m.link.is_some()));
     }
 
     /// Found by the fuzzer: Markdown with a quote pasted on an empty folded heading left the

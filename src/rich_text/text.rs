@@ -376,6 +376,8 @@ pub struct RichTextElement {
     /// Horizontal nudge for the placeholder glyphs only (caret stays put).
     pub placeholder_dx: f32,
     pub selection: Option<Range<usize>>,
+    pub secondary: Vec<Range<usize>>,
+    pub secondary_ends: Vec<usize>,
     pub caret: Option<usize>,
     /// The caret sits at the end of a wrapped row: draw it there rather than
     /// at the start of the row below (both are the same text offset).
@@ -877,9 +879,14 @@ pub fn build_runs(
     highlight: Option<&Vec<crate::highlight::Span>>,
 ) -> Vec<TextRun> {
     let mut runs = vec![];
-    let chinese_quotes = if text.text.chars().any(is_quote) { cjk_quotes(&text.text) } else { vec![] };
+    let ascii = text.text.is_ascii();
+    let chinese_quotes = if !ascii && text.text.chars().any(is_quote) { cjk_quotes(&text.text) } else { vec![] };
     // `#标签` in the link colour (a click searches for it); in page text, not code or a field
     let tags: Vec<Range<usize>> = if spec.mono || !spec.doc_font { vec![] } else { fdl_core::props::tag_spans(&text.text).into_iter().map(|(r, _)| r).collect() };
+    // Both the text runs and their cuts advance in byte order. Keep the
+    // first live token, including across cuts inside a string or comment.
+    let mut tokens = highlight.map_or(&[][..], Vec::as_slice);
+    let ordered = tokens.is_sorted_by_key(|(r, _, _)| r.start);
     for (range, m) in text.spans() {
         // Split by the marked (IME) range and syntax highlight boundaries.
         let mut cuts = vec![range.start, range.end];
@@ -897,10 +904,12 @@ pub fn build_runs(
         // Curly quotes render in a Latin-width face (QUOTE_FONT) rather
         // than the body face's full-width ones, but in Chinese text in the
         // Chinese one (`cjk_quotes`).
-        for (i, ch) in text.text[range.clone()].char_indices() {
-            if is_quote(ch) || is_cjk_punct(ch) {
-                cuts.push(range.start + i);
-                cuts.push(range.start + i + ch.len_utf8());
+        if !ascii {
+            for (i, ch) in text.text[range.clone()].char_indices() {
+                if is_quote(ch) || is_cjk_punct(ch) {
+                    cuts.push(range.start + i);
+                    cuts.push(range.start + i + ch.len_utf8());
+                }
             }
         }
         cuts.sort();
@@ -913,9 +922,10 @@ pub fn build_runs(
             let mut color = span_color(spec, m);
             if !m.code && m.link.is_none() && tags.iter().any(|t| t.start <= a && b <= t.end) { color = Theme::link(); }
             let mut hl_italic = false;
-            if let Some(h) = highlight
-                && let Some((_, hc, it)) = h.iter().find(|(r, _, _)| r.start <= a && b <= r.end)
-            {
+            while tokens.first().is_some_and(|(r, _, _)| r.end <= a) {
+                tokens = &tokens[1..];
+            }
+            if let Some((_, hc, it)) = tokens.iter().take_while(|(r, _, _)| !ordered || r.start <= a).find(|(r, _, _)| r.start <= a && b <= r.end) {
                 color = *hc;
                 hl_italic = *it;
             }
@@ -1336,7 +1346,10 @@ impl Element for RichTextElement {
             let runs = [TextRun { len: "…".len(), font: font_for(&self.spec, &Marks::default()), color: self.spec.color, background_color: None, underline: None, strikethrough: None }];
             window.text_system().shape_line("…".into(), px(self.spec.size), &runs, None)
         });
-        let cut: Vec<Option<(Bounds<Pixels>, bool)>> = layout.lines.iter().enumerate().map(|(hi, (_, line))| {
+        // Prepaint emits one contiguous group of rows per hard line, even for an
+        // empty line. Walk those groups in order instead of rescanning the block.
+        let line_rows = || layout.lines.iter().zip(layout.rows.chunk_by(|a, b| a.hard == b.hard));
+        let cut: Vec<Option<(Bounds<Pixels>, bool)>> = line_rows().map(|((_, line), rows)| {
             let ell = ell.as_ref()?;
             let l = &line.unwrapped_layout;
             if l.width <= bounds.size.width + px(0.5) { return None }
@@ -1348,7 +1361,7 @@ impl Element for RichTextElement {
             } else {
                 line.text.char_indices().map(|(i, c)| l.x_for_index(i + c.len_utf8())).take_while(|x| *x <= room).last().unwrap_or(px(0.))
             };
-            let top = layout.rows.iter().find(|r| r.hard == hi).map_or(px(0.), |r| r.y);
+            let top = rows[0].y;
             let left = if rtl { bounds.right() - keep } else { bounds.left() };
             Some((Bounds::new(point(left, bounds.top() + top), size(keep, lh)), rtl))
         }).collect();
@@ -1362,8 +1375,10 @@ impl Element for RichTextElement {
             Some((_, false)) => TextAlign::Left,
             None => gpui_align(line),
         };
-        for (hi, (_, line)) in layout.lines.iter().enumerate() {
-            let tops: Vec<Pixels> = layout.rows.iter().filter(|r| r.hard == hi).map(|r| r.y + r.base_dy).collect();
+        let mut tops = Vec::new();
+        for (hi, ((_, line), rows)) in line_rows().enumerate() {
+            tops.clear();
+            tops.extend(rows.iter().map(|r| r.y + r.base_dy));
             clipped(hi, window, &mut |window| { let _ = line.paint_background_rows(o, lh, &tops, align_of(hi, line), Some(bounds), window, cx); });
         }
         // the selection's tint, half as strong
@@ -1371,7 +1386,7 @@ impl Element for RichTextElement {
         for r in self.kept.iter().flat_map(|r| layout.rects_for(r.clone())) {
             window.paint_quad(fill(r, kept));
         }
-        if let Some(sel) = &self.selection {
+        for sel in self.selection.iter().chain(self.secondary.iter().filter(|r| !r.is_empty())) {
             let rects = if self.line_select {
                 if self.text.is_empty() { vec![Bounds::new(bounds.origin, size(bounds.size.width, lh))] }
                 else { layout.rows.iter().filter(|r| r.range.start <= sel.end && (r.range.end > sel.start || r.range.start >= sel.start)).map(|r| Bounds::new(point(bounds.left(), bounds.top() + r.y), size(bounds.size.width, r.h))).collect() }
@@ -1420,7 +1435,7 @@ impl Element for RichTextElement {
         }
         for eq in prepaint.placed.iter().filter(|e| e.geom.ext.is_none()) {
             let ix = eq.geom.ix;
-            let selected = self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end);
+            let selected = self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end);
             let pressed = self.pressed(ix);
             let hovered = self.hovered(eq, window);
             let ph = eq.geom.placeholder;
@@ -1439,8 +1454,9 @@ impl Element for RichTextElement {
                 window.paint_quad(fill(eq.view, bg).corner_radii(px(4.)));
             }
         }
-        for (hi, (_, line)) in layout.lines.iter().enumerate() {
-            let tops: Vec<Pixels> = layout.rows.iter().filter(|r| r.hard == hi).map(|r| r.y + r.base_dy).collect();
+        for (hi, ((_, line), rows)) in line_rows().enumerate() {
+            tops.clear();
+            tops.extend(rows.iter().map(|r| r.y + r.base_dy));
             clipped(hi, window, &mut |window| { let _ = line.paint_rows(o, lh, &tops, align_of(hi, line), Some(bounds), window, cx); });
             if let (Some((c, rtl)), Some(e)) = (cut[hi], &ell) {
                 let x = if rtl { c.left() - e.width } else { c.right() };
@@ -1493,6 +1509,14 @@ impl Element for RichTextElement {
             }
         }
         self.paint_spelling(layout, window);
+        for range in self.secondary.iter().filter(|r| r.is_empty()) {
+            let p = if self.secondary_ends.contains(&range.start) {
+                layout.position_at_row_end(range.start)
+            } else { layout.position_for(range.start) };
+            let h = px(self.spec.size * 1.18);
+            let top = p.y + (lh - h) / 2.;
+            window.paint_quad(fill(Bounds::new(point(p.x, top), size(px(2.), h)), Theme::caret()).corner_radii(px(1.)));
+        }
         if (self.show_caret || self.glide.is_some())
             && !self.block_caret
             && let Some(c) = self.caret
@@ -1543,7 +1567,7 @@ impl RichTextElement {
         let EqBody::Button { line, font, color, disabled, editing, bh, wrap_h, pad } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
         let v = eq.view;
-        if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
+        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
             // `.docx-button-component__wrapper--selected`, behind the button.
             window.paint_quad(fill(Bounds::new(v.origin, size(v.size.width, px(*wrap_h))), Theme::selection()));
         }
@@ -1584,7 +1608,7 @@ impl RichTextElement {
         let EqBody::File { line, font, kind, icon, text_x } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
         let v = eq.view;
-        if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
+        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(v, Theme::selection()));
         }
         let o = eq.origin;
@@ -1605,7 +1629,7 @@ impl RichTextElement {
         let v = eq.view;
         let hovered = !deleted && self.hovered(eq, window);
         // Hovered, only its words take the link's hover colour, as a web link's do (#658: no fill).
-        if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
+        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(v, Theme::selection()));
         }
         let o = eq.origin;
@@ -1632,7 +1656,7 @@ impl RichTextElement {
     fn paint_note(&self, eq: &PlacedEq, window: &mut Window, cx: &mut App) {
         let EqBody::Note { line, font, at } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
-        if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
+        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(eq.view, Theme::selection()));
         }
         let color = if self.hovered(eq, window) { Theme::link_hover() } else { Theme::link() };
@@ -1646,7 +1670,7 @@ impl RichTextElement {
         let EqBody::Reminder { line, icon, icon_color, filled, text_x } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
         let v = eq.view;
-        if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
+        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(v, Theme::selection()));
         }
         let o = eq.origin;

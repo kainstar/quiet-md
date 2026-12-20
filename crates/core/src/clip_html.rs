@@ -104,6 +104,7 @@ fn block(b: &Block, dir: &Path, out: &mut String) {
         BlockKind::Table(t) => table(t, dir, out),
         BlockKind::Grid | BlockKind::Column { .. } => write_blocks(&b.children, dir, out),
         BlockKind::File(f) => { let _ = write!(out, "<p>{}</p>", esc(&f.name)); }
+        BlockKind::Embed { .. } => { let _ = write!(out, "<p>{}</p>", esc(&b.text.plain_text())); }
         BlockKind::DataTable(t) => {
             let grid = crate::table::block_grid(dir, t);
             if grid.is_empty() { return }
@@ -118,6 +119,7 @@ fn block(b: &Block, dir: &Path, out: &mut String) {
         BlockKind::Board(bd) => {
             for line in bd.plain_text().lines().filter(|l| !l.trim().is_empty()) { let _ = write!(out, "<p>{}</p>", esc(line)); }
         }
+        BlockKind::Html(HtmlBlock { source, .. }) => { let _ = write!(out, "<pre><code>{}</code></pre>", esc(source)); }
         BlockKind::Countdown(_) | BlockKind::SubPageList => {}
         BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
             (text, Some(link)) if crate::paste::link_ok(&link) => {

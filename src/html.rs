@@ -384,6 +384,8 @@ impl Writer<'_> {
                 out.push_str("</div>");
             }
             BlockKind::Column { .. } => self.blocks(&b.children, depth, out),
+            // 嵌入: its mention, as 链接视图 shows it
+            BlockKind::Embed { .. } => { let _ = write!(out, "<div class=\"b\" dir=\"auto\"{align}>{}</div>", inline(&b.text, self.opts.style)); }
             BlockKind::File(f) => {
                 let _ = write!(out, "<div class=\"b\"{align}>{}", esc(&f.name));
                 out.push_str("</div>");
@@ -407,6 +409,7 @@ impl Writer<'_> {
                     let _ = write!(out, "<div class=\"board\">{}</div>", bd.svg_in(&crate::store::Store::active_dir()));
                 }
             }
+            BlockKind::Html(HtmlBlock { source, .. }) => { let _ = write!(out, "<pre><code>{}</code></pre>", esc(source)); }
             BlockKind::Countdown(c) => {
                 // The add-on's face as of the export.
                 let left = c.remaining(crate::time::now_ms());
