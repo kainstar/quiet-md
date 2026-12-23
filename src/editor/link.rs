@@ -1,7 +1,7 @@
 //! Links: the URL rules, the link panel, the hover card
 //! with its 更多 menu, and opening links on click.
 
-use super::core::{Core, EditKind, Pos, Selection, TITLE};
+use super::core::{EditKind, Pos, Selection, TITLE};
 use super::overlays::{Tool, at, row};
 use super::view::{Editor, Mark, Menu};
 use crate::l10n::text;
@@ -80,19 +80,6 @@ type LinkRef = (BlockId, Range<usize>);
 
 fn opens_link(m: &Modifiers, cx: &App) -> bool {
     !m.shift && (!crate::prefs::link_requires_modifier() || m.secondary(cx))
-}
-
-/// Ordinary paste over selected words. Keep the selection and its other marks.
-pub(super) fn paste_url(core: &mut Core, text: &str) -> bool {
-    if core.sel.is_collapsed() || core.in_block_mode() || core.cell_sel.is_some() { return false }
-    let url = text.trim();
-    let url = if is_link_input(url) { normalize(url) }
-        else if url.contains("://") && let Some(u) = crate::external_link::link_input(url) { u }
-        else { return false };
-    let (start, end) = core.ordered();
-    if start.block == TITLE || core.is_code(start.block) || core.is_code(end.block) { return false }
-    core.apply_marks(|m| if m.inline.is_none() { m.link = Some(url.clone()) });
-    true
 }
 
 /// What `link_ui.click` holds for a pressed `#标签` (no URL starts so).
@@ -196,7 +183,6 @@ impl Editor {
 
     pub(super) fn link_input_ok(&self, cx: &App) -> bool {
         let link = self.link_field.read(cx).text.trim();
-        if link.is_empty() { return !self.link_ui.orig.1.is_empty() }
         is_link_input(link) || is_anchor_input(link) || self.keeps_file_link(link) || crate::external_link::link_input(link).is_some()
     }
 
@@ -236,11 +222,6 @@ impl Editor {
     pub(super) fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Menu::Link { block, range, only_link }) = self.menu.clone() else { return };
         let link = self.link_field.read(cx).text.trim().to_string();
-        if link.is_empty() {
-            if self.link_ui.orig.1.is_empty() { return }
-            self.close_link_panel(window, cx);
-            return self.remove_link((block, range), window, cx);
-        }
         let file = self.keeps_file_link(&link);
         let anchor = is_anchor_input(&link);
         // A file or folder on this computer, or another app's link (`external_link`): kept as such, not made into `http://`.
@@ -803,28 +784,8 @@ use crate::input::TextField;
 
 #[cfg(test)]
 mod tests {
-    use super::{Core, Editor, Pos, Selection, contains_url, is_link_input, link_at, normalize, openable, paste_url};
+    use super::{Editor, contains_url, is_link_input, link_at, normalize, openable};
     use crate::model::{Marks, RichText};
-
-    #[test]
-    fn paste_url_keeps_selected_words_and_styles_in_one_undo_step() {
-        let mut core = Core::new(crate::docxml::parse("<title>T</title><p>a<b>字</b>b</p><p>cd</p>").unwrap());
-        let (a, b) = (core.doc.blocks[0].id, core.doc.blocks[1].id);
-        core.sel = Selection { anchor: Pos::new(b, 1), head: Pos::new(a, 1) };
-        let original = core.doc.clone();
-        assert!(!paste_url(&mut core, "see https://example.org"));
-        assert!(!paste_url(&mut core, "https://a.org\nhttps://b.org"));
-        assert!(paste_url(&mut core, " example.org "));
-        assert_eq!(core.selected_text(), "字b\nc");
-        let first = core.text_of(a).unwrap();
-        assert_eq!(link_at(first, 1), Some((1..5, "http://example.org".into())));
-        assert!(first.all_marks(1..4, |m| m.bold));
-        assert_eq!(link_at(core.text_of(b).unwrap(), 0), Some((0..1, "http://example.org".into())));
-        core.undo();
-        assert_eq!(core.doc, original);
-        core.sel = Selection::caret(Pos::new(a, 1));
-        assert!(!paste_url(&mut core, "https://example.org"));
-    }
 
     #[gpui::test]
     fn link_cursor_tracks_modifiers_without_mouse_motion(cx: &mut gpui::TestAppContext) {
@@ -842,25 +803,6 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.update(|window, _| window.cursor_style_at(p)), Some(expected));
         }
-    }
-
-    #[gpui::test]
-    fn empty_url_removes_only_the_link(cx: &mut gpui::TestAppContext) {
-        let doc = crate::docxml::parse(r#"<title>T</title><p><a href="https://example.org"><b>name</b></a></p>"#).unwrap();
-        let id = doc.blocks[0].id;
-        let (editor, cx) = cx.add_window_view(|window, cx| Editor::new(doc, 0, None, window, cx));
-        cx.update(|window, cx| editor.update(cx, |e, cx| {
-            e.core.sel = Selection::caret(Pos::new(id, 1));
-            e.link_from_selection(window, cx);
-            e.link_field.update(cx, |f, cx| f.set_text("  ", cx));
-            assert!(e.link_input_ok(cx));
-            e.submit_link(window, cx);
-            let t = e.core.text_of(id).unwrap();
-            assert_eq!(t.text, "name");
-            assert!(t.all_marks(0..4, |m| m.bold && m.link.is_none()));
-            e.core.undo();
-            assert_eq!(link_at(e.core.text_of(id).unwrap(), 1), Some((0..4, "https://example.org".into())));
-        }));
     }
 
     #[test]
